@@ -23,8 +23,10 @@ export interface RecorderOptions {
     gif?: boolean | GifOptions;
     /** Base name used for downloaded files (no extension). Defaults to 'capture'. */
     name?: string;
-    /** Called when the recording finishes and files have been downloaded. */
+    /** Called when the recording finishes. */
     onDone?: () => void;
+    /** Receive completed files instead of starting browser downloads. */
+    onFile?: (filename: string, file: Blob) => void;
     /** Optional audio stream to mix into the recorded video. */
     audioStream?: MediaStream;
 }
@@ -48,6 +50,7 @@ export class Recorder {
     private doVideo = true;
     private name = 'capture';
     private onDone: (() => void) | undefined;
+    private onFile: RecorderOptions['onFile'];
 
     private mediaRecorder: MediaRecorder | undefined;
     private videoChunks: Blob[] = [];
@@ -78,6 +81,7 @@ export class Recorder {
         this.doVideo = options.video ?? true;
         this.name = options.name ?? 'capture';
         this.onDone = options.onDone;
+        this.onFile = options.onFile;
 
         this.pngFrames = [];
         this.videoChunks = [];
@@ -135,12 +139,10 @@ export class Recorder {
         }
     }
 
-    /** Call this after renderer.render() on every animation frame. */
-    tick() {
+    /** Call after rendering. For offline capture, pass the frame's media time in ms. */
+    tick(mediaTimeMs?: number) {
         if (!this.active) return;
-
-        const now = performance.now();
-        const elapsed = now - this.startTime;
+        const elapsed = mediaTimeMs ?? performance.now() - this.startTime;
 
         if (this.pngIntervalMs !== undefined && elapsed - this.lastPngTime >= this.pngIntervalMs) {
             const dataUrl = this.renderer.domElement.toDataURL('image/png');
@@ -150,19 +152,18 @@ export class Recorder {
 
         if (this.gifEncoder && this.gifScratchCtx && this.gifScratchCanvas &&
                 this.gifFrameCount < this.gifMaxFrames &&
-                elapsed - this.lastGifTime >= this.gifFrameIntervalMs) {
+                elapsed - this.lastGifTime >= this.gifFrameIntervalMs - Number.EPSILON * elapsed) {
             const { width, height } = this.gifScratchCanvas;
             this.gifScratchCtx.drawImage(this.renderer.domElement, 0, 0);
             const { data } = this.gifScratchCtx.getImageData(0, 0, width, height);
-            const delayCs = Math.round(this.gifFrameIntervalMs / 10); // GIF delay is in centiseconds
             const palette = quantize(data, 256);
             const index = applyPalette(data, palette);
-            this.gifEncoder.writeFrame(index, width, height, { delay: delayCs, palette });
+            this.gifEncoder.writeFrame(index, width, height, { delay: this.gifFrameIntervalMs, palette });
             this.gifFrameCount++;
             this.lastGifTime = elapsed;
 
             if (this.gifFrameCount >= this.gifMaxFrames) {
-                console.log(`[recorder] GIF hit frame limit (${this.gifMaxFrames}), finishing GIF early`);
+                console.log(`[recorder] GIF reached its frame limit (${this.gifMaxFrames})`);
                 this.flushGif();
             }
         }
@@ -189,9 +190,9 @@ export class Recorder {
     private flushGif() {
         if (!this.gifEncoder) return;
         this.gifEncoder.finish();
-        const bytes = this.gifEncoder.bytesView();
+        const bytes = new Uint8Array(this.gifEncoder.bytesView());
         const blob = new Blob([bytes], { type: 'image/gif' });
-        this.download(URL.createObjectURL(blob), `${this.name}.gif`, true);
+        this.emitFile(`${this.name}.gif`, blob);
         this.gifEncoder = undefined;
         this.gifScratchCanvas = undefined;
         this.gifScratchCtx = undefined;
@@ -205,7 +206,7 @@ export class Recorder {
                 else resolve();
             });
             const blob = new Blob(this.videoChunks, { type: 'video/webm' });
-            this.download(URL.createObjectURL(blob), `${this.name}.webm`, true);
+            this.emitFile(`${this.name}.webm`, blob);
         }
 
         if (this.pngFrames.length > 0) {
@@ -219,7 +220,7 @@ export class Recorder {
                 files[name] = bytes;
             }
             zip(files, (err, data) => {
-                if (!err) this.download(URL.createObjectURL(new Blob([data as BlobPart])), `${this.name}-frames.zip`, true);
+                if (!err) this.emitFile(`${this.name}-frames.zip`, new Blob([data as BlobPart]));
             });
         }
 
@@ -229,12 +230,17 @@ export class Recorder {
         this.onDone?.();
     }
 
-    private download(url: string, filename: string, revoke: boolean) {
+    private emitFile(filename: string, file: Blob) {
+        if (this.onFile) {
+            this.onFile(filename, file);
+            return;
+        }
+        const url = URL.createObjectURL(file);
         const a = document.createElement('a');
         a.href = url;
         a.download = filename;
         a.click();
-        if (revoke) setTimeout(() => URL.revokeObjectURL(url), 5000);
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
     }
 }
 

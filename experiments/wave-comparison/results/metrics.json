@@ -1,0 +1,35 @@
+{
+  "detailed-64x24": {
+    "source_components": 9,
+    "active_cells": 592,
+    "grid_components": 9,
+    "wave_body_components": 3,
+    "wave_body_components_before_repair": 3,
+    "foam_components": 6,
+    "seed_columns_one_based": [
+      3,
+      6,
+      7,
+      10,
+      28,
+      33,
+      37,
+      51,
+      56
+    ],
+    "onset_steps": 60,
+    "onsets_per_250ms": [
+      53,
+      35,
+      98,
+      201,
+      66,
+      63,
+      53,
+      23
+    ],
+    "main_component_onset_x_correlation": 0.952,
+    "clip_ms": 3200,
+    "verified_frames": 80
+  }
+}

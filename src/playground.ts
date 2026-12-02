@@ -10,17 +10,25 @@ import {
 } from './transitions';
 import { Colour, PixelArtTarget } from './language2';
 import { ALPHABET_WITH_EXCLAMATION } from './constants';
-import { frameDisplay } from './util';
+import { bresenhamLine, frameDisplay, rgb2Hex } from './util';
 import { Recorder } from './recorder';
+import { decodePng, sampleRgbaGrid, type RGB } from './alpha-grid';
 
 // ── Constants ────────────────────────────────────────────────────────────────
-const SW = 32;
-const SH = 6;
+const DEFAULT_COLS = 32;
+const DEFAULT_ROWS = 6;
+const MAX_GRID_EDGE = 32;
+const sharedGrid = readGridSize(playgroundParams());
+let SW = sharedGrid?.cols ?? DEFAULT_COLS;
+let SH = sharedGrid?.rows ?? DEFAULT_ROWS;
+let gridSizeLocked = sharedGrid !== undefined;
 let REEL = ALPHABET_WITH_EXCLAMATION.split('');
 const CELL_W = 16;
 const CELL_H = 24;
 const PAINTER_CELL = 18;
 const SHAPE_CELL = 10;
+const SHAPE_ON_RGB: RGB = [200, 160, 64];
+const SHAPE_ON_COLOR = rgb2Hex(...SHAPE_ON_RGB);
 const CHAR_W = 16;
 const CHAR_H = 22;
 
@@ -86,6 +94,16 @@ function buildOrderDefs(): OrderDef[] {
     const manuals: OrderDef[] = [
         { name: 'GrowFromCentre', description: ORDER_DESCRIPTIONS['GrowFromCentre'] ?? '',
             create: () => new GrowFromCentre((w, h) => [Math.floor(w / 2), Math.floor(h / 2)]) },
+        { name: 'GrowFromPoint', description: ORDER_DESCRIPTIONS.GrowFromPoint,
+            create: () => new OrderModule.GrowFromPoint(() => [0, 0], (x, y) => [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]) },
+        { name: 'GrowAlongContour', description: ORDER_DESCRIPTIONS.GrowAlongContour,
+            create: () => new OrderModule.GrowAlongContour([0, 0]) },
+        { name: 'GrowAlongContoursParallel', description: 'Follows each connected contour in parallel',
+            create: () => new OrderModule.GrowAlongContoursParallel([0, 0]) },
+        { name: 'InterpolationOrder', description: 'Sweeps between contours from left to right',
+            create: () => new OrderModule.InterpolationOrder(new OrderModule.LeftToRight()) },
+        { name: 'PropagateFromObject', description: 'Propagates inward from the left edge of a shape',
+            create: () => new OrderModule.PropagateFromObject(new OrderModule.LeftToRight()) },
 { name: 'Custom (Painter)', description: 'Paint your own timing grid', isPainter: true,
             create: () => new PainterOrder(painterGrid) },
     ];
@@ -99,6 +117,7 @@ function buildOrderDefs(): OrderDef[] {
 }
 
 const ORDER_DEFS = buildOrderDefs();
+const TARGET_ORDERS = ORDER_DEFS.filter(def => !def.isPainter);
 
 // ── Transition registry ───────────────────────────────────────────────────────
 interface TransitionDef {
@@ -130,7 +149,18 @@ const TRANSITION_DEFS: TransitionDef[] = [
     { name: 'CustomTransition',     description: 'Custom 4-group transition — configure in the editor below', needsOrder: false, isCustom: true, create: _o => null as unknown as Transition },
 ];
 
+const TARGET_TRANSITIONS = TRANSITION_DEFS.filter(def => !def.isCustom && !def.needsOnChar);
+
 // ── Sequence nodes ────────────────────────────────────────────────────────────
+type DotColors = ReadonlyArray<RGB | null>;
+
+interface ShapeTarget {
+    name: string;
+    order: string;
+    transition: string;
+    cells: Set<number>;
+}
+
 interface CTGroupState { linkTo: string; intervalType: string; count: number; points: number[] }
 interface CTSerializedState {
     diff: CTGroupState; stable: CTGroupState; background: CTGroupState;
@@ -140,6 +170,9 @@ interface CTSerializedState {
 interface PlaygroundNode {
     startGrid:       boolean[][];
     endGrid:         boolean[][];
+    startColors?:    DotColors;
+    endColors?:      DotColors;
+    shapeTargets?:   ShapeTarget[];
     startCharGrid?:  string[][];
     endCharGrid?:    string[][];
     transitionIdx:   number;
@@ -183,6 +216,10 @@ let isPainting = false;
 
 let startGrid: boolean[][] = Array.from({ length: SH }, () => new Array(SW).fill(false));
 let endGrid:   boolean[][] = Array.from({ length: SH }, () => new Array(SW).fill(true));
+let startColors: DotColors | undefined;
+let endColors: DotColors | undefined;
+let shapeTargets: ShapeTarget[] = [];
+let activeShapeTarget = 0;
 let shapeDragValue = false;
 let shapeDragTarget: 'start' | 'end' | null = null;
 
@@ -195,11 +232,13 @@ let useCharSource = false;
 let selectedOrderIdx = 0;
 let selectedTransitionIdx = 0;
 
-let is3dMode = true;
+let is3dMode = false;
 let hw3d: SplitflapHardware | null = null;
 let simContainer: HTMLElement;
 
-let simulatedFrames: string[][] = [];
+type ShapeCells = (string | null)[];
+type PreviewFrame = string[] | { cells: ShapeCells };
+let simulatedFrames: PreviewFrame[] = [];
 let currentTick = 0;
 let animTimer: ReturnType<typeof setInterval> | null = null;
 let isLooping = true;
@@ -219,6 +258,7 @@ let hw: SplitflapHardware;
 // ── DOM refs (assigned in init) ───────────────────────────────────────────────
 let previewCanvas: HTMLCanvasElement;
 let previewCtx: CanvasRenderingContext2D;
+let previewFrameControls: HTMLElement;
 let painterCanvas: HTMLCanvasElement;
 let painterCtx: CanvasRenderingContext2D;
 let tickCounter: HTMLElement;
@@ -290,15 +330,38 @@ function gridToPixelArt(grid: boolean[][]): PixelArtTarget {
     return new PixelArtTarget(grid.map(row => row.map(v => v as unknown as Colour)), false as unknown as Colour);
 }
 
-function renderShapeCanvas(ctx: CanvasRenderingContext2D, grid: boolean[][]) {
-    for (let row = 0; row < SH; row++) {
-        for (let col = 0; col < SW; col++) {
-            const x = col * SHAPE_CELL;
-            const y = row * SHAPE_CELL;
-            ctx.fillStyle = grid[row][col] ? '#c8a040' : '#1a1a1a';
-            ctx.fillRect(x, y, SHAPE_CELL - 1, SHAPE_CELL - 1);
+function getShapeCells(grid: boolean[][], colors?: DotColors): ShapeCells {
+    return grid.flat().map((on, id) => {
+        if (!on) return null;
+        const rgb = colors?.[id];
+        return rgb ? rgb2Hex(...rgb) : SHAPE_ON_COLOR;
+    });
+}
+
+function shapeCellsToPixelArt(cells: ShapeCells): PixelArtTarget {
+    const grid = Array.from({ length: SH }, (_, row) =>
+        cells.slice(row * SW, (row + 1) * SW).map(color => color ?? '')
+    );
+    return new PixelArtTarget(grid, '');
+}
+
+function renderShapeCanvas(ctx: CanvasRenderingContext2D, cells: ShapeCells, cellSize = SHAPE_CELL) {
+    const cols = ctx.canvas.width / cellSize;
+    const rows = ctx.canvas.height / cellSize;
+    for (let row = 0; row < rows; row++) {
+        for (let col = 0; col < cols; col++) {
+            const x = col * cellSize;
+            const y = row * cellSize;
+            ctx.fillStyle = cells[row * cols + col] ?? '#1a1a1a';
+            ctx.fillRect(x, y, cellSize - 1, cellSize - 1);
         }
     }
+}
+
+function renderShapeEditor(which: 'start' | 'end') {
+    if (which === 'start') renderShapeCanvas(startShapeCtx, getShapeCells(startGrid, startColors));
+    else renderShapeCanvas(endShapeCtx, getShapeCells(endGrid, endColors));
+    renderTargetCanvas();
 }
 
 const SHAPE_ON_CHAR = 'd';
@@ -311,6 +374,18 @@ function syncCharFromShape(which: 'start' | 'end') {
         for (let c = 0; c < SW; c++)
             charGrid[r][c] = shapeGrid[r][c] ? SHAPE_ON_CHAR : ' ';
     renderCharCanvas(charCtx, charGrid, null);
+}
+
+function replaceShapeGrid(which: 'start' | 'end', grid: boolean[][], colors?: DotColors) {
+    if (which === 'start') {
+        startGrid = grid;
+        startColors = colors;
+    } else {
+        endGrid = grid;
+        endColors = colors;
+    }
+    renderShapeEditor(which);
+    syncCharFromShape(which);
 }
 
 function shapeCanvasCellAt(e: MouseEvent, canvas: HTMLCanvasElement): [number, number] | null {
@@ -331,19 +406,13 @@ function textToGrid(text: string): boolean[][] {
 }
 
 function buildShapeCanvases() {
-    startShapeCanvas.width = SW * SHAPE_CELL;
-    startShapeCanvas.height = SH * SHAPE_CELL;
-    endShapeCanvas.width = SW * SHAPE_CELL;
-    endShapeCanvas.height = SH * SHAPE_CELL;
-
-    renderShapeCanvas(startShapeCtx, startGrid);
-    renderShapeCanvas(endShapeCtx, endGrid);
+    renderShapeEditor('start');
+    renderShapeEditor('end');
     syncCharFromShape('start');
     syncCharFromShape('end');
 
     function attachListeners(canvas: HTMLCanvasElement, which: 'start' | 'end') {
         const grid = () => which === 'start' ? startGrid : endGrid;
-        const ctx  = () => which === 'start' ? startShapeCtx : endShapeCtx;
 
         canvas.addEventListener('mousedown', e => {
             e.preventDefault();
@@ -353,7 +422,7 @@ function buildShapeCanvases() {
             shapeDragValue = !grid()[row][col];
             shapeDragTarget = which;
             grid()[row][col] = shapeDragValue;
-            renderShapeCanvas(ctx(), grid());
+            renderShapeEditor(which);
             syncCharFromShape(which);
         });
         canvas.addEventListener('mousemove', e => {
@@ -362,7 +431,7 @@ function buildShapeCanvases() {
             if (!cell) return;
             const [col, row] = cell;
             grid()[row][col] = shapeDragValue;
-            renderShapeCanvas(ctx(), grid());
+            renderShapeEditor(which);
             syncCharFromShape(which);
         });
         canvas.addEventListener('mouseup', () => { shapeDragTarget = null; });
@@ -374,36 +443,261 @@ function buildShapeCanvases() {
     attachListeners(endShapeCanvas, 'end');
 
     document.getElementById('start-clear-btn')!.addEventListener('click', () => {
-        startGrid = Array.from({ length: SH }, () => new Array(SW).fill(false));
-        renderShapeCanvas(startShapeCtx, startGrid);
-        syncCharFromShape('start');
+        replaceShapeGrid('start', Array.from({ length: SH }, () => new Array(SW).fill(false)));
     });
     document.getElementById('start-fill-btn')!.addEventListener('click', () => {
-        startGrid = Array.from({ length: SH }, () => new Array(SW).fill(true));
-        renderShapeCanvas(startShapeCtx, startGrid);
-        syncCharFromShape('start');
+        replaceShapeGrid('start', Array.from({ length: SH }, () => new Array(SW).fill(true)));
     });
     document.getElementById('end-clear-btn')!.addEventListener('click', () => {
-        endGrid = Array.from({ length: SH }, () => new Array(SW).fill(false));
-        renderShapeCanvas(endShapeCtx, endGrid);
-        syncCharFromShape('end');
+        replaceShapeGrid('end', Array.from({ length: SH }, () => new Array(SW).fill(false)));
     });
     document.getElementById('end-fill-btn')!.addEventListener('click', () => {
-        endGrid = Array.from({ length: SH }, () => new Array(SW).fill(true));
-        renderShapeCanvas(endShapeCtx, endGrid);
-        syncCharFromShape('end');
+        replaceShapeGrid('end', Array.from({ length: SH }, () => new Array(SW).fill(true)));
     });
 
     document.getElementById('start-text-input')!.addEventListener('input', e => {
-        startGrid = textToGrid((e.target as HTMLInputElement).value);
-        renderShapeCanvas(startShapeCtx, startGrid);
-        syncCharFromShape('start');
+        replaceShapeGrid('start', textToGrid((e.target as HTMLInputElement).value));
     });
     document.getElementById('end-text-input')!.addEventListener('input', e => {
-        endGrid = textToGrid((e.target as HTMLInputElement).value);
-        renderShapeCanvas(endShapeCtx, endGrid);
-        syncCharFromShape('end');
+        replaceShapeGrid('end', textToGrid((e.target as HTMLInputElement).value));
     });
+}
+
+function renderTargetCanvas() {
+    const count = shapeTargets[activeShapeTarget]?.cells.size ?? 0;
+    document.getElementById('target-count')!.textContent = `${count} ${count === 1 ? 'cell' : 'cells'}`;
+    if (!(document.getElementById('target-section') as HTMLDetailsElement).open) return;
+    const canvas = document.getElementById('target-canvas') as HTMLCanvasElement;
+    const frame = document.getElementById('target-frame') as HTMLSelectElement;
+    const isStart = frame.value === 'start';
+    if (canvas.width !== SW * SHAPE_CELL) canvas.width = SW * SHAPE_CELL;
+    if (canvas.height !== SH * SHAPE_CELL) canvas.height = SH * SHAPE_CELL;
+    const ctx = canvas.getContext('2d')!;
+    renderShapeCanvas(ctx, getShapeCells(isStart ? startGrid : endGrid, isStart ? startColors : endColors));
+    shapeTargets.forEach((target, index) => {
+        ctx.strokeStyle = index === activeShapeTarget ? '#60ddff' : 'rgba(255,255,255,0.5)';
+        for (const id of target.cells) {
+            const x = (id % SW) * SHAPE_CELL;
+            const y = Math.floor(id / SW) * SHAPE_CELL;
+            ctx.strokeRect(x + 0.5, y + 0.5, SHAPE_CELL - 2, SHAPE_CELL - 2);
+        }
+    });
+}
+
+function renderTargetEditor() {
+    const select = document.getElementById('target-select') as HTMLSelectElement;
+    const target = shapeTargets[activeShapeTarget];
+    select.replaceChildren(...shapeTargets.map(({ name }, i) => new Option(name, String(i))));
+    select.value = String(activeShapeTarget);
+    select.hidden = !target;
+    document.getElementById('target-controls')!.hidden = !target;
+    if (target) {
+        (document.getElementById('target-name') as HTMLInputElement).value = target.name;
+        const order = document.getElementById('target-order') as HTMLSelectElement;
+        order.value = target.order;
+        order.disabled = !TARGET_TRANSITIONS.find(def => def.name === target.transition)?.needsOrder;
+        (document.getElementById('target-transition') as HTMLSelectElement).value = target.transition;
+    }
+    renderTargetCanvas();
+}
+
+function buildTargetEditor() {
+    const section = document.getElementById('target-section') as HTMLDetailsElement;
+    const select = document.getElementById('target-select') as HTMLSelectElement;
+    const name = document.getElementById('target-name') as HTMLInputElement;
+    const order = document.getElementById('target-order') as HTMLSelectElement;
+    const transition = document.getElementById('target-transition') as HTMLSelectElement;
+    const frame = document.getElementById('target-frame') as HTMLSelectElement;
+    const tool = document.getElementById('target-tool') as HTMLSelectElement;
+    const tolerance = document.getElementById('target-tolerance') as HTMLInputElement;
+    const canvas = document.getElementById('target-canvas') as HTMLCanvasElement;
+    order.replaceChildren(...TARGET_ORDERS.map(def => new Option(def.name)));
+    transition.replaceChildren(...TARGET_TRANSITIONS.map(def => new Option(def.name)));
+
+    document.getElementById('target-add')!.addEventListener('click', () => {
+        let number = 1;
+        while (shapeTargets.some(target => target.name === `Target ${number}`)) number++;
+        const current = TRANSITION_DEFS[selectedTransitionIdx];
+        const currentOrder = ORDER_DEFS[selectedOrderIdx];
+        shapeTargets.push({
+            name: `Target ${number}`,
+            order: TARGET_ORDERS.includes(currentOrder) ? currentOrder.name : 'AllAtOnce',
+            transition: TARGET_TRANSITIONS.includes(current) ? current.name : 'WaveTransition',
+            cells: new Set(),
+        });
+        activeShapeTarget = shapeTargets.length - 1;
+        renderTargetEditor();
+    });
+    document.getElementById('target-remove')!.addEventListener('click', () => {
+        shapeTargets.splice(activeShapeTarget, 1);
+        activeShapeTarget = Math.max(0, Math.min(activeShapeTarget, shapeTargets.length - 1));
+        renderTargetEditor();
+    });
+    document.getElementById('target-clear')!.addEventListener('click', () => {
+        shapeTargets[activeShapeTarget]?.cells.clear();
+        renderTargetCanvas();
+    });
+    select.addEventListener('change', () => {
+        activeShapeTarget = Number(select.value);
+        renderTargetEditor();
+    });
+    name.addEventListener('change', () => {
+        const target = shapeTargets[activeShapeTarget];
+        if (!target) return;
+        target.name = name.value.trim() || target.name;
+        renderTargetEditor();
+    });
+    order.addEventListener('change', () => { shapeTargets[activeShapeTarget].order = order.value; });
+    transition.addEventListener('change', () => {
+        shapeTargets[activeShapeTarget].transition = transition.value;
+        renderTargetEditor();
+    });
+    frame.addEventListener('change', renderTargetCanvas);
+    section.addEventListener('toggle', renderTargetCanvas);
+    tool.addEventListener('change', () => {
+        document.getElementById('target-color-controls')!.hidden = tool.value !== 'color';
+    });
+    tolerance.addEventListener('input', () => {
+        document.getElementById('target-tolerance-value')!.textContent = tolerance.value;
+    });
+
+    function paint(ids: number[], assign: boolean) {
+        const target = shapeTargets[activeShapeTarget];
+        if (!target) return;
+        for (const id of ids) {
+            if (assign) {
+                for (const other of shapeTargets) other.cells.delete(id);
+                target.cells.add(id);
+            } else {
+                target.cells.delete(id);
+            }
+        }
+        renderTargetCanvas();
+    }
+
+    let drag: { pointer: number; assign: boolean; cell: [number, number] } | undefined;
+    canvas.addEventListener('pointerdown', event => {
+        const cell = shapeCanvasCellAt(event, canvas);
+        const target = shapeTargets[activeShapeTarget];
+        if (event.button !== 0 || !cell || !target) return;
+        const id = cell[1] * SW + cell[0];
+        if (tool.value === 'color') {
+            const isStart = frame.value === 'start';
+            const visible = (isStart ? startGrid : endGrid).flat();
+            if (!visible[id]) return;
+            const colors = isStart ? startColors : endColors;
+            const [r, g, b] = colors?.[id] ?? SHAPE_ON_RGB;
+            const distance = tolerance.valueAsNumber;
+            const matches = visible.flatMap((on, index) => {
+                if (!on) return [];
+                const [red, green, blue] = colors?.[index] ?? SHAPE_ON_RGB;
+                return Math.hypot(red - r, green - g, blue - b) <= distance ? [index] : [];
+            });
+            paint(matches, true);
+            return;
+        }
+        drag = { pointer: event.pointerId, assign: !target.cells.has(id), cell };
+        canvas.setPointerCapture(event.pointerId);
+        paint([id], drag.assign);
+    });
+    canvas.addEventListener('pointermove', event => {
+        if (!drag || drag.pointer !== event.pointerId) return;
+        const cell = shapeCanvasCellAt(event, canvas);
+        if (!cell) return;
+        const ids = bresenhamLine(...drag.cell, ...cell).map(({ x, y }) => y * SW + x);
+        paint(ids, drag.assign);
+        drag.cell = cell;
+    });
+    canvas.addEventListener('lostpointercapture', () => { drag = undefined; });
+    renderTargetEditor();
+}
+
+function buildPngImport() {
+    const importButton = document.getElementById('png-import-btn') as HTMLButtonElement;
+    const fileInput = document.getElementById('png-import-file') as HTMLInputElement;
+    const panel = document.getElementById('png-import-panel')!;
+    const status = document.getElementById('png-import-status')!;
+    const thresholdInput = document.getElementById('png-import-threshold') as HTMLInputElement;
+    const thresholdValue = document.getElementById('png-import-threshold-value')!;
+    const canvas = document.getElementById('png-import-preview') as HTMLCanvasElement;
+    const ctx = canvas.getContext('2d')!;
+
+    let draft: { cols: number; rows: number; coverage: number[][]; colors: DotColors } | null = null;
+    let loadVersion = 0;
+
+    function resetImport() {
+        loadVersion++;
+        draft = null;
+        panel.hidden = true;
+        status.textContent = '';
+    }
+
+    function thresholdGrid(alphaCoverage: number[][]): boolean[][] {
+        const threshold = thresholdInput.valueAsNumber / 100;
+        return alphaCoverage.map(row => row.map(alpha => alpha >= threshold));
+    }
+
+    function updatePreview() {
+        if (!draft) return;
+        const percent = `${thresholdInput.value}%`;
+        thresholdValue.textContent = percent;
+        thresholdInput.setAttribute('aria-valuetext', percent);
+        renderShapeCanvas(ctx, getShapeCells(thresholdGrid(draft.coverage), draft.colors));
+    }
+
+    function applyTo(which: 'start' | 'end') {
+        if (!draft) return;
+        resizeWorkspace(draft.cols, draft.rows);
+        gridSizeLocked = true;
+        replaceShapeGrid(which, thresholdGrid(draft.coverage), draft.colors);
+        nodes[selectedNodeIdx] = captureNode();
+        renderSequencePanel();
+        updateURL();
+        resetImport();
+        status.textContent = which === 'start' ? 'Applied to Start.' : 'Applied to End.';
+        importButton.focus();
+    }
+
+    importButton.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', async () => {
+        const file = fileInput.files?.[0];
+        if (!file) return;
+        fileInput.value = '';
+        resetImport();
+        const version = loadVersion;
+        status.textContent = 'Reading PNG…';
+        try {
+            const image = await decodePng(file);
+            if (version !== loadVersion) return;
+            const scale = Math.min(1, MAX_GRID_EDGE / Math.max(image.width, image.height));
+            const cols = gridSizeLocked ? SW : Math.max(1, Math.round(image.width * scale));
+            const rows = gridSizeLocked ? SH : Math.max(1, Math.round(image.height * scale));
+            const cells = sampleRgbaGrid(image, cols, rows);
+            draft = {
+                cols,
+                rows,
+                coverage: cells.map(row => row.map(cell => cell.coverage)),
+                colors: cells.flat().map(cell => cell.rgb),
+            };
+            canvas.width = cols * SHAPE_CELL;
+            canvas.height = rows * SHAPE_CELL;
+            thresholdInput.value = thresholdInput.defaultValue;
+            updatePreview();
+            panel.hidden = false;
+            status.textContent = `Previewing ${file.name} · ${cols} × ${rows}`;
+        } catch {
+            if (version === loadVersion) status.textContent = 'Could not read this PNG.';
+        }
+    });
+    thresholdInput.addEventListener('input', updatePreview);
+    document.getElementById('png-import-start')!.addEventListener('click', () => applyTo('start'));
+    document.getElementById('png-import-end')!.addEventListener('click', () => applyTo('end'));
+    document.getElementById('png-import-cancel')!.addEventListener('click', () => {
+        resetImport();
+        importButton.focus();
+    });
+
+    return resetImport;
 }
 
 // ── Character grid ────────────────────────────────────────────────────────────
@@ -472,11 +766,7 @@ function expandForFlipCounts(groupActions: GroupAction[], flipCounts: number[]):
 }
 
 function buildCharCanvases() {
-    startCharCanvas.width = SW * CHAR_W;
-    startCharCanvas.height = SH * CHAR_H;
     startCharCanvas.tabIndex = 0;
-    endCharCanvas.width = SW * CHAR_W;
-    endCharCanvas.height = SH * CHAR_H;
     endCharCanvas.tabIndex = 0;
 
     renderCharCanvas(startCharCtx, startCharGrid, null);
@@ -590,7 +880,77 @@ function timeToColor(value: number, maxValue: number): string {
 }
 
 // ── Simulation ────────────────────────────────────────────────────────────────
-function simulate(groupActions: GroupAction[], initialState?: number[]): string[][] {
+function buildShapePreviewActions(groupActions: GroupAction[], start: ShapeCells, end: ShapeCells): GroupAction[] {
+    const flipped = start.map(() => false);
+    const schedule: GroupAction[] = [];
+    let firstTick = 1;
+    let lastTick = 0;
+
+    for (const group of groupActions) {
+        const flips: GroupAction['actions'] = [];
+        for (const [action, ids] of group.actions) {
+            if (action !== Action.FLIP || ids.length === 0) continue;
+            // A flip command targets each cell once.
+            const targets = [...new Set(ids)];
+            for (const id of targets) flipped[id] = !flipped[id];
+            flips.push([Action.FLIP, targets]);
+        }
+        if (flips.length === 0) continue;
+        const tick = Math.round(group.tPlus);
+        firstTick = Math.min(firstTick, tick);
+        lastTick = Math.max(lastTick, tick);
+        schedule.push(new GroupAction(tick, flips));
+    }
+
+    // Effects can stop mid-cycle. Flip any remaining differences after the effect.
+    const remaining = end.flatMap((color, id) => {
+        const needsFlip = color !== start[id];
+        return flipped[id] === needsFlip ? [] : [id];
+    });
+    if (remaining.length > 0) schedule.push(new GroupAction(lastTick + 1, [[Action.FLIP, remaining]]));
+
+    // Keep frame zero for Start, including when the first action is at tick zero.
+    return firstTick < 1 ? delayGroupActions(schedule, 1 - firstTick) : schedule;
+}
+
+function actionsInTarget(actions: GroupAction[], cells: ReadonlySet<number>): GroupAction[] {
+    return actions.flatMap(group => {
+        const within: GroupAction['actions'] = [];
+        for (const [action, ids] of group.actions) {
+            const selected = ids.filter(id => cells.has(id));
+            if (selected.length > 0) within.push([action, selected]);
+        }
+        return within.length > 0 ? [new GroupAction(group.tPlus, within)] : [];
+    });
+}
+
+function buildTargetPreviewActions(
+    base: GroupAction[], start: ShapeCells, end: ShapeCells, duration: number, scale: number, text: string,
+): GroupAction[] {
+    const schedule: GroupAction[] = [];
+    const unassigned = new Set(start.keys());
+    const masked = (shape: ShapeCells, cells: ReadonlySet<number>) => shape.map((color, id) => cells.has(id) ? color : null);
+
+    for (const target of shapeTargets) {
+        if (target.cells.size === 0) continue;
+        const order = TARGET_ORDERS.find(def => def.name === target.order)!.create(text);
+        const transition = TARGET_TRANSITIONS.find(def => def.name === target.transition)!;
+        const effect = transition.create(order);
+        if (effect instanceof OneByOneFlipAll) effect.diffOrderOnly = diffOrderOnlyInput.checked;
+        const from = masked(start, target.cells);
+        const to = masked(end, target.cells);
+        const actions = effect.generateGroupActions(shapeCellsToPixelArt(from), shapeCellsToPixelArt(to), duration, hw);
+        // Effects with background motion can emit flips for the entire board.
+        const within = actionsInTarget(actions, target.cells);
+        schedule.push(...buildShapePreviewActions(scaleGroupActions(within, scale), from, to));
+        for (const id of target.cells) unassigned.delete(id);
+    }
+
+    schedule.push(...buildShapePreviewActions(actionsInTarget(base, unassigned), masked(start, unassigned), masked(end, unassigned)));
+    return schedule.sort((a, b) => a.tPlus - b.tPlus);
+}
+
+function simulate<Cell>(groupActions: GroupAction[], states: readonly Cell[], initialState?: number[]): Cell[][] {
     const numUnits = SW * SH;
     const state = initialState ? [...initialState] : new Array(numUnits).fill(0);
     const maxTick = groupActions.length > 0
@@ -604,7 +964,7 @@ function simulate(groupActions: GroupAction[], initialState?: number[]): string[
         byTick.get(t)!.push(ga);
     }
 
-    const frames: string[][] = [state.map(i => REEL[i])];
+    const frames = [state.map(i => states[i])];
 
     for (let t = 1; t <= maxTick; t++) {
         const gas = byTick.get(t) ?? [];
@@ -612,28 +972,37 @@ function simulate(groupActions: GroupAction[], initialState?: number[]): string[
             for (const [action, ids] of ga.actions) {
                 if (action === Action.FLIP || action === Action.INCREMENT) {
                     for (const id of ids) {
-                        state[id] = (state[id] + 1) % REEL.length;
+                        state[id] = (state[id] + 1) % states.length;
                     }
                 }
             }
         }
-        frames.push([...state.map(i => REEL[i])]);
+        frames.push(state.map(i => states[i]));
     }
 
     return frames;
 }
 
 // ── Preview rendering ─────────────────────────────────────────────────────────
-function renderPreviewFrame(frame: string[], prevFrame: string[] | null) {
+function renderPreviewFrame(frame: PreviewFrame, prevFrame: PreviewFrame | null) {
     const ctx = previewCtx;
+    const shape = !Array.isArray(frame);
+    const height = SH * (shape ? CELL_W : CELL_H);
+    if (previewCanvas.height !== height) previewCanvas.height = height;
     ctx.fillStyle = '#0d0d0d';
-    ctx.fillRect(0, 0, SW * CELL_W, SH * CELL_H);
+    ctx.fillRect(0, 0, previewCanvas.width, height);
 
+    if (shape) {
+        renderShapeCanvas(ctx, frame.cells, CELL_W);
+        return;
+    }
+
+    const previous = Array.isArray(prevFrame) ? prevFrame : null;
     for (let row = 0; row < SH; row++) {
         for (let col = 0; col < SW; col++) {
             const idx = row * SW + col;
             const ch = frame[idx] ?? ' ';
-            const changed = prevFrame !== null && prevFrame[idx] !== ch;
+            const changed = previous !== null && previous[idx] !== ch;
 
             const x = col * CELL_W;
             const y = row * CELL_H;
@@ -653,10 +1022,10 @@ function renderPreviewFrame(frame: string[], prevFrame: string[] | null) {
 // ── Timeline viewer ───────────────────────────────────────────────────────────
 const TL_CELL = 3;
 const TL_LABEL = 46;
-const TL_ENTRY = TL_CELL * SH + 3;
 const TL_NODE_COLORS = ['#c8a040', '#40a8c8', '#a040c8', '#40c880', '#c84040', '#c8c840'];
 
 function renderTimeline(actions: GroupAction[], nodeBoundaries: number[] = []) {
+    const entryHeight = TL_CELL * SH + 3;
     const flipsAtTime = new Map<number, Set<number>>();
     for (const ga of actions) {
         const t = Math.round(ga.tPlus);
@@ -669,7 +1038,7 @@ function renderTimeline(actions: GroupAction[], nodeBoundaries: number[] = []) {
     const times = [...flipsAtTime.keys()].sort((a, b) => a - b);
 
     timelineCanvas.width  = TL_LABEL + SW * TL_CELL;
-    timelineCanvas.height = Math.max(1, times.length * TL_ENTRY);
+    timelineCanvas.height = Math.max(1, times.length * entryHeight);
 
     const ctx = timelineCanvas.getContext('2d')!;
     ctx.fillStyle = '#0d0d0d';
@@ -683,7 +1052,7 @@ function renderTimeline(actions: GroupAction[], nodeBoundaries: number[] = []) {
 
     times.forEach((t, i) => {
         const flipping = flipsAtTime.get(t)!;
-        const y = i * TL_ENTRY;
+        const y = i * entryHeight;
         const color = nodeBoundaries.length > 1
             ? TL_NODE_COLORS[nodeAt(t) % TL_NODE_COLORS.length]
             : '#c8a040';
@@ -711,9 +1080,52 @@ function updateTimeline() {
 // ── Animation loop ────────────────────────────────────────────────────────────
 function stopAnimation() {
     if (animTimer !== null) { clearInterval(animTimer); animTimer = null; }
+    playBtn.textContent = '▶ Play';
+}
+
+function showPreviewTick(tick: number) {
+    currentTick = tick;
+    const previous = tick > 0 ? simulatedFrames[tick - 1] : null;
+    renderPreviewFrame(simulatedFrames[tick], previous);
+    tickCounter.textContent = `tick ${tick} / ${simulatedFrames.length - 1}`;
+}
+
+function startAnimation() {
+    const lastTick = simulatedFrames.length - 1;
+    if (lastTick < 1) return;
+    if (currentTick === lastTick) showPreviewTick(0);
+
+    playBtn.textContent = '⏸ Pause';
+    animTimer = setInterval(() => {
+        showPreviewTick(currentTick === lastTick ? 0 : currentTick + 1);
+        if (!isLooping && currentTick === lastTick) stopAnimation();
+    }, speedMs);
+}
+
+function updatePreviewFrameControls() {
+    previewFrameControls.hidden = is3dMode || simulatedFrames.length === 0;
+}
+
+function playFrames(frames: PreviewFrame[]) {
+    stopAnimation();
+    simulatedFrames = frames;
+    updatePreviewFrameControls();
+    showPreviewTick(0);
+    startAnimation();
 }
 
 // ── URL state ─────────────────────────────────────────────────────────────────
+function playgroundParams(): URLSearchParams {
+    return new URLSearchParams(location.hash.startsWith('#n=') ? location.hash.slice(1) : location.search);
+}
+
+function readGridSize(params: URLSearchParams): { cols: number; rows: number } | undefined {
+    const cols = Number(params.get('cols'));
+    const rows = Number(params.get('rows'));
+    if ([cols, rows].every(n => Number.isInteger(n) && n >= 1 && n <= MAX_GRID_EDGE)) return { cols, rows };
+    return undefined;
+}
+
 function packBoolGrid(grid: boolean[][]): string {
     const flat = grid.flat();
     const bytes = new Uint8Array(Math.ceil(flat.length / 8));
@@ -748,16 +1160,74 @@ function unpackBoolGrid(s: string, rows: number, cols: number): boolean[][] {
     } catch { return Array.from({ length: rows }, () => new Array(cols).fill(false)); }
 }
 
+function packDotColors(colors: DotColors): string {
+    const wide = SW * SH > 256;
+    const bytes: number[] = [];
+    colors.forEach((rgb, id) => {
+        if (!rgb) return;
+        if (wide) bytes.push(id >> 8);
+        bytes.push(id & 255, ...rgb);
+    });
+    return btoa(String.fromCharCode(...bytes));
+}
+
+function unpackDotColors(value: string | null): DotColors | undefined {
+    if (!value) return undefined;
+    try {
+        const bytes = atob(value);
+        const indexBytes = SW * SH > 256 ? 2 : 1;
+        const recordSize = indexBytes + 3;
+        if (bytes.length % recordSize !== 0) return undefined;
+        const colors = new Array<RGB | null>(SW * SH).fill(null);
+        for (let i = 0; i < bytes.length; i += recordSize) {
+            const id = indexBytes === 2 ? (bytes.charCodeAt(i) << 8) | bytes.charCodeAt(i + 1) : bytes.charCodeAt(i);
+            if (id >= colors.length) return undefined;
+            const rgb = i + indexBytes;
+            colors[id] = [bytes.charCodeAt(rgb), bytes.charCodeAt(rgb + 1), bytes.charCodeAt(rgb + 2)];
+        }
+        return colors;
+    } catch { return undefined; }
+}
+
+function unpackShapeTargets(value: string | null): ShapeTarget[] | undefined {
+    if (!value) return undefined;
+    try {
+        const raw = JSON.parse(value) as Array<Omit<ShapeTarget, 'cells'> & { cells: number[] }>;
+        if (!Array.isArray(raw)) return undefined;
+        const claimed = new Set<number>();
+        const targets: ShapeTarget[] = [];
+        for (const target of raw) {
+            if (!target || typeof target.name !== 'string' || !Array.isArray(target.cells)) continue;
+            if (!TARGET_ORDERS.some(def => def.name === target.order)) continue;
+            if (!TARGET_TRANSITIONS.some(def => def.name === target.transition)) continue;
+            const cells = new Set(target.cells.filter(id => Number.isInteger(id) && id >= 0 && id < SW * SH && !claimed.has(id)));
+            for (const id of cells) claimed.add(id);
+            targets.push({ name: target.name.slice(0, 64), order: target.order, transition: target.transition, cells });
+        }
+        return targets;
+    } catch { return undefined; }
+}
+
 function updateURL() {
     const params = new URLSearchParams();
     params.set('n',   String(nodes.length));
     params.set('sel', String(selectedNodeIdx));
+    if (gridSizeLocked) {
+        params.set('cols', String(SW));
+        params.set('rows', String(SH));
+    }
     for (let i = 0; i < nodes.length; i++) {
         const node = nodes[i];
         params.set(`${i}.tr`,    TRANSITION_DEFS[node.transitionIdx]?.name ?? '');
         params.set(`${i}.or`,    ORDER_DEFS[node.orderIdx]?.name ?? '');
         params.set(`${i}.s`,     packBoolGrid(node.startGrid));
         params.set(`${i}.e`,     packBoolGrid(node.endGrid));
+        if (node.startColors) params.set(`${i}.srgb`, packDotColors(node.startColors));
+        if (node.endColors)   params.set(`${i}.ergb`, packDotColors(node.endColors));
+        if (node.shapeTargets?.length) {
+            const targets = node.shapeTargets.map(target => ({ ...target, cells: [...target.cells] }));
+            params.set(`${i}.targets`, JSON.stringify(targets));
+        }
         if (node.startCharGrid) params.set(`${i}.sc`, packCharGrid(node.startCharGrid));
         if (node.endCharGrid)   params.set(`${i}.ec`, packCharGrid(node.endCharGrid));
         params.set(`${i}.dur`,   String(node.duration));
@@ -769,7 +1239,10 @@ function updateURL() {
         params.set(`${i}.doo`,   node.diffOrderOnly ? '1' : '0');
         if (node.ctState) params.set(`${i}.ct`, JSON.stringify(node.ctState));
     }
-    history.replaceState(null, '', '?' + params.toString());
+    // Larger color grids can exceed the server's request line limit.
+    const useFragment = gridSizeLocked || nodes.some(node => node.shapeTargets?.length);
+    const state = useFragment ? `#${params}` : `?${params}`;
+    history.replaceState(null, '', location.pathname + state);
 }
 
 function loadNodeFromParams(params: URLSearchParams, prefix: string): PlaygroundNode {
@@ -780,6 +1253,9 @@ function loadNodeFromParams(params: URLSearchParams, prefix: string): Playground
     if (orName) { const idx = ORDER_DEFS.findIndex(d => d.name === orName);      if (idx !== -1) node.orderIdx = idx; }
     const s = params.get(`${prefix}s`); if (s) node.startGrid = unpackBoolGrid(s, SH, SW);
     const e = params.get(`${prefix}e`); if (e) node.endGrid   = unpackBoolGrid(e, SH, SW);
+    node.startColors = unpackDotColors(params.get(`${prefix}srgb`));
+    node.endColors   = unpackDotColors(params.get(`${prefix}ergb`));
+    node.shapeTargets = unpackShapeTargets(params.get(`${prefix}targets`));
     const sc = params.get(`${prefix}sc`); if (sc) node.startCharGrid = unpackCharGrid(sc, SH, SW);
     const ec = params.get(`${prefix}ec`); if (ec) node.endCharGrid   = unpackCharGrid(ec, SH, SW);
     if (params.has(`${prefix}dur`))   node.duration  = parseInt(params.get(`${prefix}dur`)!)   || 200;
@@ -795,7 +1271,7 @@ function loadNodeFromParams(params: URLSearchParams, prefix: string): Playground
 }
 
 function loadFromURL() {
-    const params = new URLSearchParams(location.search);
+    const params = playgroundParams();
 
     // ── New multi-node format ──
     if (params.has('n')) {
@@ -845,6 +1321,9 @@ function generateAndPlay() {
     let o2: PixelArtTarget;
     let groupActions: GroupAction[];
     let initialState: number[] | undefined;
+    let colorTargets: [PixelArtTarget, PixelArtTarget] | undefined;
+    const start = getShapeCells(startGrid, startColors);
+    const end = getShapeCells(endGrid, endColors);
 
     if (transDef.isCustom) {
         if (!ctBuildActions) return;
@@ -877,50 +1356,48 @@ function generateAndPlay() {
     } else {
         o1 = gridToPixelArt(startGrid);
         o2 = gridToPixelArt(endGrid);
-        groupActions = transition.generateGroupActions(o1, o2, t, hw);
+        const changesColorWhileOn = start.some((color, id) => color !== null && end[id] !== null && color !== end[id]);
+        if (changesColorWhileOn) colorTargets = [shapeCellsToPixelArt(start), shapeCellsToPixelArt(end)];
+        groupActions = transition.generateGroupActions(...(colorTargets ?? [o1, o2]), t, hw);
     }
 
     if (scale !== 1) groupActions = scaleGroupActions(groupActions, scale);
 
-    lastNodeActions = groupActions;
+    let frames: PreviewFrame[];
+    const hasTargets = !useCharSource && !transDef.isCustom && shapeTargets.some(target => target.cells.size > 0);
+    if (useCharSource || transDef.isCustom) {
+        lastNodeActions = groupActions;
+        frames = simulate(groupActions, REEL, initialState);
+    } else {
+        lastNodeActions = hasTargets
+            ? buildTargetPreviewActions(groupActions, start, end, t, scale, text)
+            : buildShapePreviewActions(groupActions, start, end);
+        // Cells unchanged between the endpoints can still toggle during an effect.
+        const reverse = end.map((color, id) => {
+            if (color !== start[id]) return color;
+            return color === null ? SHAPE_ON_COLOR : null;
+        });
+        frames = simulate(lastNodeActions, [false, true]).map(frame => ({
+            cells: frame.map((flipped, id) => flipped ? reverse[id] : start[id]),
+        }));
+    }
     updateTimeline();
 
     if (is3dMode && hw3d) {
         const flipId = (id: number) => (SH - 1 - Math.floor(id / SW)) * SW + (id % SW);
-        const flipped = groupActions.map(ga => new GroupAction(
+        const hardwareActions = colorTargets
+            ? scaleGroupActions(transition.generateGroupActions(o1, o2, t, hw), scale)
+            : groupActions;
+        const flipped = hardwareActions.map(ga => new GroupAction(
             ga.tPlus,
             ga.actions.map(([action, ids]) => [action, ids.map(flipId)] as [Action, number[]])
         ));
         hw3d.compile(flipped);
     }
 
-    simulatedFrames = simulate(groupActions, initialState);
-    currentTick = 0;
-
-    renderMaskViz(o1, o2, order);
+    renderMaskViz(...(colorTargets ?? [o1, o2]), order, hasTargets ? lastNodeActions : undefined);
     updateURL();
-
-    stopAnimation();
-    if (simulatedFrames.length === 0) return;
-
-    renderPreviewFrame(simulatedFrames[0], null);
-    tickCounter.textContent = `tick 0 / ${simulatedFrames.length - 1}`;
-
-    playBtn.textContent = '⏸ Pause';
-    animTimer = setInterval(() => {
-        const prev = currentTick > 0 ? simulatedFrames[currentTick - 1] : null;
-        renderPreviewFrame(simulatedFrames[currentTick], prev);
-        tickCounter.textContent = `tick ${currentTick} / ${simulatedFrames.length - 1}`;
-        currentTick++;
-        if (currentTick >= simulatedFrames.length) {
-            if (isLooping) {
-                currentTick = 0;
-            } else {
-                stopAnimation();
-                playBtn.textContent = '▶ Play';
-            }
-        }
-    }, speedMs) as ReturnType<typeof setInterval>;
+    playFrames(frames);
 }
 
 // ── Painter ────────────────────────────────────────────────────────────────────
@@ -988,7 +1465,7 @@ function buildPainterLegend() {
 }
 
 // ── Mask result visualizer ────────────────────────────────────────────────────
-function renderMaskViz(o1: PixelArtTarget, o2: PixelArtTarget, order: GridOrder) {
+function renderMaskViz(o1: PixelArtTarget, o2: PixelArtTarget, order: GridOrder, targetActions?: GroupAction[]) {
     const cw = SHAPE_CELL, ch = SHAPE_CELL;
     maskVizCanvas.width = SW * cw;
     maskVizCanvas.height = SH * ch;
@@ -996,6 +1473,21 @@ function renderMaskViz(o1: PixelArtTarget, o2: PixelArtTarget, order: GridOrder)
 
     ctx.fillStyle = '#0d0d0d';
     ctx.fillRect(0, 0, maskVizCanvas.width, maskVizCanvas.height);
+
+    if (targetActions) {
+        const firstFlip = new Map<number, number>();
+        for (const group of targetActions) {
+            for (const [, ids] of group.actions) {
+                for (const id of ids) if (!firstFlip.has(id)) firstFlip.set(id, group.tPlus);
+            }
+        }
+        const lastStart = Math.max(0, ...firstFlip.values());
+        for (const [id, tick] of firstFlip) {
+            ctx.fillStyle = timeToColor(tick, lastStart);
+            ctx.fillRect((id % SW) * cw, Math.floor(id / SW) * ch, cw - 1, ch - 1);
+        }
+        return;
+    }
 
     const flip = diffIndices(o1, o2, hw);
     if (flip.length === 0) return;
@@ -1050,6 +1542,19 @@ function renderOrderMini(canvas: HTMLCanvasElement, order: GridOrder) {
     }
 }
 
+function refreshOrderPreviews() {
+    document.querySelectorAll('#orders-pane .ref-item').forEach((item, i) => {
+        const def = ORDER_DEFS[i];
+        if (def.needsText || def.isPainter) return;
+        const mini = item.querySelector('canvas') ?? document.createElement('canvas');
+        try {
+            renderOrderMini(mini, def.create());
+            mini.className = 'ref-item-canvas';
+            if (!mini.parentElement) item.appendChild(mini);
+        } catch { mini.remove(); }
+    });
+}
+
 // ── UI builders ────────────────────────────────────────────────────────────────
 function buildComposerUI() {
     // Transitions
@@ -1096,15 +1601,6 @@ function buildReferencePanel() {
         item.className = 'ref-item' + (i === 0 ? ' selected' : '');
         item.innerHTML = `<div class="ref-item-name">${def.name}${def.needsText ? '<span class="ref-item-badge">text</span>' : ''}${def.isPainter ? '<span class="ref-item-badge">painter</span>' : ''}</div><div class="ref-item-desc">${def.description}</div>`;
 
-        if (!def.needsText && !def.isPainter) {
-            try {
-                const mini = document.createElement('canvas');
-                mini.className = 'ref-item-canvas';
-                renderOrderMini(mini, def.create());
-                item.appendChild(mini);
-            } catch (_) { /* skip if order fails without text */ }
-        }
-
         item.addEventListener('click', () => {
             selectedOrderIdx = i;
             orderSelect.value = String(i);
@@ -1118,6 +1614,7 @@ function buildReferencePanel() {
 
         ordersPane.appendChild(item);
     });
+    refreshOrderPreviews();
 
     const transitionsPane = document.getElementById('transitions-pane')!;
     TRANSITION_DEFS.forEach((def, i) => {
@@ -1150,8 +1647,6 @@ function buildReferencePanel() {
 }
 
 function buildPainter() {
-    painterCanvas.width = SW * PAINTER_CELL;
-    painterCanvas.height = SH * PAINTER_CELL;
     renderPainter();
     buildPainterLegend();
 
@@ -1222,11 +1717,18 @@ function refreshExportCode() {
 }
 
 // ── Sequence panel ────────────────────────────────────────────────────────────
+function copyShapeTargets(targets: ShapeTarget[]): ShapeTarget[] {
+    return targets.map(target => ({ ...target, cells: new Set(target.cells) }));
+}
+
 function captureNode(): PlaygroundNode {
     const tDef = TRANSITION_DEFS[selectedTransitionIdx];
     return {
         startGrid:     startGrid.map(r => [...r]),
         endGrid:       endGrid.map(r => [...r]),
+        startColors,
+        endColors,
+        shapeTargets: copyShapeTargets(shapeTargets),
         startCharGrid: startCharGrid.map(r => [...r]),
         endCharGrid:   endCharGrid.map(r => [...r]),
         transitionIdx: selectedTransitionIdx,
@@ -1245,6 +1747,10 @@ function captureNode(): PlaygroundNode {
 function applyNode(node: PlaygroundNode) {
     startGrid = node.startGrid.map(r => [...r]);
     endGrid   = node.endGrid.map(r => [...r]);
+    startColors = node.startColors;
+    endColors   = node.endColors;
+    shapeTargets = copyShapeTargets(node.shapeTargets ?? []);
+    activeShapeTarget = 0;
     selectedTransitionIdx = node.transitionIdx;
     selectedOrderIdx      = node.orderIdx;
 
@@ -1265,8 +1771,9 @@ function applyNode(node: PlaygroundNode) {
     textField.style.display      = oDef.needsText  ? '' : 'none';
     painterSection.style.display = oDef.isPainter  ? '' : 'none';
 
-    renderShapeCanvas(startShapeCtx, startGrid);
-    renderShapeCanvas(endShapeCtx, endGrid);
+    renderShapeEditor('start');
+    renderShapeEditor('end');
+    renderTargetEditor();
     if (node.startCharGrid) {
         startCharGrid = node.startCharGrid.map(r => [...r]);
         renderCharCanvas(startCharCtx, startCharGrid, null);
@@ -1283,14 +1790,16 @@ function applyNode(node: PlaygroundNode) {
 
 function createMiniGridCanvas(charGrid: string[][], color: string): HTMLCanvasElement {
     const cell = 3;
+    const cols = charGrid[0]?.length ?? 0;
+    const rows = charGrid.length;
     const canvas = document.createElement('canvas');
-    canvas.width  = SW * cell;
-    canvas.height = SH * cell;
+    canvas.width  = cols * cell;
+    canvas.height = rows * cell;
     const ctx = canvas.getContext('2d')!;
     ctx.fillStyle = '#0d0d0d';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    for (let row = 0; row < SH; row++)
-        for (let col = 0; col < SW; col++) {
+    for (let row = 0; row < rows; row++)
+        for (let col = 0; col < cols; col++) {
             const ch = charGrid[row]?.[col];
             ctx.fillStyle = (ch && ch !== ' ') ? color : '#1c1c1c';
             ctx.fillRect(col * cell, row * cell, cell - 1, cell - 1);
@@ -1530,26 +2039,7 @@ function playSequence() {
         )));
     }
 
-    simulatedFrames = simulate(allActions);
-    currentTick = 0;
-
-    stopAnimation();
-    if (simulatedFrames.length === 0) return;
-
-    renderPreviewFrame(simulatedFrames[0], null);
-    tickCounter.textContent = `tick 0 / ${simulatedFrames.length - 1}`;
-
-    playBtn.textContent = '⏸ Pause';
-    animTimer = setInterval(() => {
-        const prev = currentTick > 0 ? simulatedFrames[currentTick - 1] : null;
-        renderPreviewFrame(simulatedFrames[currentTick], prev);
-        tickCounter.textContent = `tick ${currentTick} / ${simulatedFrames.length - 1}`;
-        currentTick++;
-        if (currentTick >= simulatedFrames.length) {
-            if (isLooping) { currentTick = 0; }
-            else { stopAnimation(); playBtn.textContent = '▶ Play'; }
-        }
-    }, speedMs) as ReturnType<typeof setInterval>;
+    playFrames(simulate(allActions, REEL));
 }
 
 function buildTimelinePanel() {
@@ -1580,28 +2070,25 @@ function buildExportModal() {
 }
 
 function buildPreviewControls() {
-    previewCanvas.width = SW * CELL_W;
-    previewCanvas.height = SH * CELL_H;
+    previewFrameControls = document.getElementById('preview-frame-controls')!;
 
     playBtn.addEventListener('click', () => {
         if (animTimer !== null) {
             stopAnimation();
-            playBtn.textContent = '▶ Play';
+        } else if (simulatedFrames.length === 0) {
+            generateAndPlay();
         } else {
-            if (simulatedFrames.length === 0) { generateAndPlay(); return; }
-            playBtn.textContent = '⏸ Pause';
-            animTimer = setInterval(() => {
-                const prev = currentTick > 0 ? simulatedFrames[currentTick - 1] : null;
-                renderPreviewFrame(simulatedFrames[currentTick], prev);
-                tickCounter.textContent = `tick ${currentTick} / ${simulatedFrames.length - 1}`;
-                currentTick++;
-                if (currentTick >= simulatedFrames.length) {
-                    if (isLooping) { currentTick = 0; }
-                    else { stopAnimation(); playBtn.textContent = '▶ Play'; }
-                }
-            }, speedMs) as ReturnType<typeof setInterval>;
+            startAnimation();
         }
     });
+
+    function seekTo(tick: number) {
+        if (simulatedFrames.length === 0) return;
+        stopAnimation();
+        showPreviewTick(tick);
+    }
+    document.getElementById('first-frame-btn')!.addEventListener('click', () => seekTo(0));
+    document.getElementById('last-frame-btn')!.addEventListener('click', () => seekTo(simulatedFrames.length - 1));
 
     loopBtn.addEventListener('click', () => {
         isLooping = !isLooping;
@@ -1610,15 +2097,12 @@ function buildPreviewControls() {
 
     const sim3dBtn = document.getElementById('sim3d-btn') as HTMLButtonElement;
     simContainer = document.getElementById('sim-container') as HTMLElement;
-    sim3dBtn.classList.add('active');
-    simContainer.style.display = 'block';
-    previewCanvas.style.display = 'none';
-    hw3d = SplitflapHardware.Rectangular(SW, SH, (_x, _y) => REEL.map(s => new SplitflapState(s)), simContainer);
     sim3dBtn.addEventListener('click', () => {
         is3dMode = !is3dMode;
         sim3dBtn.classList.toggle('active', is3dMode);
         simContainer.style.display = is3dMode ? 'block' : 'none';
         previewCanvas.style.display = is3dMode ? 'none' : 'block';
+        updatePreviewFrameControls();
         if (is3dMode && hw3d === null) {
             hw3d = SplitflapHardware.Rectangular(SW, SH, (_x, _y) => REEL.map(s => new SplitflapState(s)), simContainer);
         }
@@ -1633,7 +2117,7 @@ function buildPreviewControls() {
         speedLabel.textContent = `${speedMs}ms`;
         if (animTimer !== null) {
             stopAnimation();
-            playBtn.click(); // restart at new speed
+            startAnimation();
         }
     });
 
@@ -1667,10 +2151,116 @@ function buildPreviewControls() {
     });
 }
 
+// ── Workspace grid ─────────────────────────────────────────────────────────────
+function fittedCellIndices(sourceCols: number, sourceRows: number, cols = SW, rows = SH): number[][] {
+    const scale = Math.min(cols / sourceCols, rows / sourceRows);
+    const left = (cols - sourceCols * scale) / 2;
+    const top = (rows - sourceRows * scale) / 2;
+    return Array.from({ length: rows }, (_, row) =>
+        Array.from({ length: cols }, (_, col) => {
+            const x = Math.floor((col + 0.5 - left) / scale);
+            const y = Math.floor((row + 0.5 - top) / scale);
+            return x >= 0 && x < sourceCols && y >= 0 && y < sourceRows ? y * sourceCols + x : -1;
+        })
+    );
+}
+
+function remapGrid<T>(grid: T[][], indices: number[][], empty: T): T[][] {
+    const cells = grid.flat();
+    return indices.map(row => row.map(id => cells[id] ?? empty));
+}
+
+function remapColors(colors: DotColors | undefined, indices: number[][]): DotColors | undefined {
+    return colors && indices.flat().map(id => colors[id] ?? null);
+}
+
+function remapShapeTargets(targets: ShapeTarget[], indices: number[]): ShapeTarget[] {
+    return targets.map(target => ({
+        ...target,
+        cells: new Set(indices.flatMap((id, index) => target.cells.has(id) ? [index] : [])),
+    }));
+}
+
+function sizeWorkspaceCanvases() {
+    charFocusedCell = null;
+    charFocusedTarget = null;
+    shapeDragTarget = null;
+    isPainting = false;
+    for (const canvas of [startShapeCanvas, endShapeCanvas, maskVizCanvas]) {
+        canvas.width = SW * SHAPE_CELL;
+        canvas.height = SH * SHAPE_CELL;
+    }
+    for (const canvas of [startCharCanvas, endCharCanvas]) {
+        canvas.width = SW * CHAR_W;
+        canvas.height = SH * CHAR_H;
+    }
+    painterCanvas.width = SW * PAINTER_CELL;
+    painterCanvas.height = SH * PAINTER_CELL;
+    previewCanvas.width = SW * CELL_W;
+    previewCanvas.height = SH * CELL_W;
+    document.getElementById('shape-grid-size')!.textContent = `${SW} × ${SH}`;
+}
+
+function clearPlayback() {
+    stopAnimation();
+    simulatedFrames = [];
+    currentTick = 0;
+    lastNodeActions = [];
+    lastSeqActions = [];
+    seqNodeBoundaries = [];
+    seqNodeEndStates = [];
+    updatePreviewFrameControls();
+    updateTimeline();
+    previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+    tickCounter.textContent = 'tick 0';
+}
+
+function resizeWorkspace(cols: number, rows: number) {
+    if (cols === SW && rows === SH) return;
+    const indices = fittedCellIndices(SW, SH, cols, rows);
+    const cellIndices = indices.flat();
+    SW = cols;
+    SH = rows;
+
+    nodes = nodes.map(node => ({
+        ...node,
+        startGrid: remapGrid(node.startGrid, indices, false),
+        endGrid: remapGrid(node.endGrid, indices, false),
+        startCharGrid: node.startCharGrid && remapGrid(node.startCharGrid, indices, ' '),
+        endCharGrid: node.endCharGrid && remapGrid(node.endCharGrid, indices, ' '),
+        startColors: remapColors(node.startColors, indices),
+        endColors: remapColors(node.endColors, indices),
+        shapeTargets: node.shapeTargets && remapShapeTargets(node.shapeTargets, cellIndices),
+    }));
+    startGrid = remapGrid(startGrid, indices, false);
+    endGrid = remapGrid(endGrid, indices, false);
+    startCharGrid = remapGrid(startCharGrid, indices, ' ');
+    endCharGrid = remapGrid(endCharGrid, indices, ' ');
+    startColors = remapColors(startColors, indices);
+    endColors = remapColors(endColors, indices);
+    shapeTargets = remapShapeTargets(shapeTargets, cellIndices);
+    painterGrid = remapGrid(painterGrid, indices, 0);
+
+    sizeWorkspaceCanvases();
+    clearPlayback();
+    renderShapeEditor('start');
+    renderShapeEditor('end');
+    renderCharCanvas(startCharCtx, startCharGrid, null);
+    renderCharCanvas(endCharCtx, endCharGrid, null);
+    renderPainter();
+    refreshOrderPreviews();
+    rebuildHardware();
+}
+
 // ── Reset all state ────────────────────────────────────────────────────────────
 function resetAll() {
-    stopAnimation();
     history.replaceState(null, '', location.pathname);
+    SW = DEFAULT_COLS;
+    SH = DEFAULT_ROWS;
+    gridSizeLocked = false;
+    sizeWorkspaceCanvases();
+    clearPlayback();
+    refreshOrderPreviews();
 
     nodes = [makeNode()];
     selectedNodeIdx = 0;
@@ -1678,8 +2268,13 @@ function resetAll() {
 
     startGrid = Array.from({ length: SH }, () => new Array(SW).fill(false));
     endGrid   = Array.from({ length: SH }, () => new Array(SW).fill(false));
-    renderShapeCanvas(startShapeCtx, startGrid);
-    renderShapeCanvas(endShapeCtx, endGrid);
+    startColors = undefined;
+    endColors   = undefined;
+    shapeTargets = [];
+    activeShapeTarget = 0;
+    renderShapeEditor('start');
+    renderShapeEditor('end');
+    renderTargetEditor();
     (document.getElementById('start-text-input') as HTMLInputElement).value = '';
     (document.getElementById('end-text-input')   as HTMLInputElement).value = '';
 
@@ -1693,12 +2288,6 @@ function resetAll() {
 
     painterGrid = Array.from({ length: SH }, () => new Array(SW).fill(0));
     renderPainter();
-
-    simulatedFrames = [];
-    currentTick = 0;
-    previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
-    tickCounter.textContent = 'tick 0';
-    playBtn.textContent = '▶ Play';
 
     rebuildHardware();
 }
@@ -2022,6 +2611,7 @@ interface LayoutEntry {
     label: string;
     grid:     boolean[][];
     charGrid: string[][];
+    colors?:  DotColors;
 }
 
 let layouts: LayoutEntry[] = [];
@@ -2035,6 +2625,24 @@ function loadLayoutsFromStorage() {
 
 function saveLayoutsToStorage() {
     localStorage.setItem('flipdot-layouts-v2', JSON.stringify(layouts));
+}
+
+function applySavedLayout(entry: LayoutEntry, which: 'start' | 'end') {
+    const indices = fittedCellIndices(entry.grid[0]?.length || SW, entry.grid.length || SH);
+    const grid = remapGrid(entry.grid, indices, false);
+    const chars = remapGrid(entry.charGrid, indices, ' ');
+    const colors = remapColors(entry.colors, indices);
+    if (which === 'start') {
+        startGrid = grid;
+        startCharGrid = chars;
+        startColors = colors;
+    } else {
+        endGrid = grid;
+        endCharGrid = chars;
+        endColors = colors;
+    }
+    renderShapeEditor(which);
+    renderCharCanvas(which === 'start' ? startCharCtx : endCharCtx, chars, null);
 }
 
 function renderLayoutPalette() {
@@ -2060,10 +2668,7 @@ function renderLayoutPalette() {
         loadStart.textContent = '→ Start';
         loadStart.addEventListener('click', e => {
             e.stopPropagation();
-            startGrid     = entry.grid.map(r => [...r]);
-            startCharGrid = entry.charGrid.map(r => [...r]);
-            renderShapeCanvas(startShapeCtx, startGrid);
-            renderCharCanvas(startCharCtx, startCharGrid, null);
+            applySavedLayout(entry, 'start');
         });
         item.appendChild(loadStart);
 
@@ -2072,10 +2677,7 @@ function renderLayoutPalette() {
         loadEnd.textContent = '→ End';
         loadEnd.addEventListener('click', e => {
             e.stopPropagation();
-            endGrid     = entry.grid.map(r => [...r]);
-            endCharGrid = entry.charGrid.map(r => [...r]);
-            renderShapeCanvas(endShapeCtx, endGrid);
-            renderCharCanvas(endCharCtx, endCharGrid, null);
+            applySavedLayout(entry, 'end');
         });
         item.appendChild(loadEnd);
 
@@ -2103,6 +2705,7 @@ function saveGridToLayout(which: 'start' | 'end') {
         label:    `${which[0].toUpperCase()}${n}`,
         grid:     grid.map(r => [...r]),
         charGrid: charGrid.map(r => [...r]),
+        colors:   which === 'start' ? startColors : endColors,
     });
     saveLayoutsToStorage();
     renderLayoutPalette();
@@ -2164,12 +2767,15 @@ function init() {
     endCharCtx        = endCharCanvas.getContext('2d')!;
     sourceSelect      = document.getElementById('source-select') as HTMLSelectElement;
 
+    sizeWorkspaceCanvases();
     buildPreviewControls();
     buildComposerUI();
     buildReferencePanel();
     buildPainter();
+    buildTargetEditor();
     buildShapeCanvases();
     buildCharCanvases();
+    const resetPngImport = buildPngImport();
     buildSequencePanel();
     buildTimelinePanel();
     buildExportModal();
@@ -2180,12 +2786,19 @@ function init() {
         useCharSource = sourceSelect.value === 'characters';
     });
 
-    document.getElementById('reset-btn')!.addEventListener('click', resetAll);
+    document.getElementById('reset-btn')!.addEventListener('click', () => {
+        resetPngImport();
+        resetAll();
+    });
 
     document.getElementById('copy-link-btn')!.addEventListener('click', () => {
         nodes[selectedNodeIdx] = captureNode();
         updateURL();
         navigator.clipboard.writeText(location.href);
+    });
+
+    window.addEventListener('hashchange', event => {
+        if (location.hash.startsWith('#n=') || new URL(event.oldURL).hash.startsWith('#n=')) location.reload();
     });
 
     loadFromURL();

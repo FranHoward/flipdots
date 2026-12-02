@@ -31,30 +31,56 @@
         color: #777;
         margin: 0 0 8px;
       }
+      #standard-eval nav { padding: 16px; }
+      body.wave-comparison { background: #f1f5f8; color: #172839; font: 15px/1.5 system-ui, sans-serif; }
+      .wave-comparison main, .wave-comparison #render { max-width: 960px; margin: 24px auto; padding: 0 20px; }
+      .wave-comparison #render:empty { display: none; }
+      .wave-comparison #render canvas, .wave-comparison article img:not([hidden]) { display: block; width: 100%; height: auto; }
+      .wave-comparison h1 { margin-bottom: 8px; }
+      .wave-comparison a { color: #175594; }
+      .wave-comparison button, .wave-comparison select { font: inherit; cursor: pointer; }
+      .wave-comparison output { margin-left: 10px; }
+      .wave-comparison #wave-cases { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 16px; }
+      .wave-comparison article { background: white; border: 1px solid #cbd6df; padding: 16px; }
+      .wave-comparison article h2 { margin: 0 0 12px; font-size: 17px; }
+      .wave-comparison article img { margin: 12px 0; }
+      .wave-comparison .wave-files { display: flex; flex-wrap: wrap; gap: 8px 16px; }
     </style>
   </head>
   <body>
-    <script type="module" src="/src/splitflap-evals.ts"></script>
+    <main id="wave-comparison" hidden></main>
     <div id="render"></div>
-    <div id="interpolation-viz-section">
-      <h2>InterpolationOrder(LeftToRight) — wave frame diffs</h2>
-      <p>Each cell colored by its assigned order value: blue (early) → red (late). Dark cells are outside the diff.</p>
-      <div id="interpolation-viz"></div>
+    <div id="standard-eval">
+      <nav><a href="?suite=wave-comparison">Wave comparison</a></nav>
+      <div id="interpolation-viz-section">
+        <h2>InterpolationOrder(LeftToRight) — wave frame diffs</h2>
+        <p>Each cell colored by its assigned order value: blue (early) → red (late). Dark cells are outside the diff.</p>
+        <div id="interpolation-viz"></div>
+      </div>
+      <div id="contour-parallel-viz-section">
+        <h2>GrowAlongContoursParallel — logo pixels</h2>
+        <p>Each cell colored by its assigned order value: blue (early) → red (late). Dark cells are background.</p>
+        <div id="contour-parallel-viz"></div>
+      </div>
+      <div id="spiral-order-viz-section">
+        <h2>SpiralOrder — "E" shape</h2>
+        <p>Each cell colored by its assigned order value: blue (early) → red (late).</p>
+        <div id="spiral-order-viz"></div>
+      </div>
+      <div id="timeline-viz-section">
+        <h2>Transition timelines — when each unit flips</h2>
+        <p>Each row is one unit (u0–u5 on a 6×1 grid). Ticks mark flip events; ×N shows total flip count.</p>
+        <div id="timeline-viz"></div>
+      </div>
     </div>
-    <div id="contour-parallel-viz-section">
-      <h2>GrowAlongContoursParallel — logo pixels</h2>
-      <p>Each cell colored by its assigned order value: blue (early) → red (late). Dark cells are background.</p>
-      <div id="contour-parallel-viz"></div>
-    </div>
-    <div id="spiral-order-viz-section">
-      <h2>SpiralOrder — "E" shape</h2>
-      <p>Each cell colored by its assigned order value: blue (early) → red (late).</p>
-      <div id="spiral-order-viz"></div>
-    </div>
-    <div id="timeline-viz-section">
-      <h2>Transition timelines — when each unit flips</h2>
-      <p>Each row is one unit (u0–u5 on a 6×1 grid). Ticks mark flip events; ×N shows total flip count.</p>
-      <div id="timeline-viz"></div>
-    </div>
+    <script type="module">
+      if (new URLSearchParams(location.search).get('suite') === 'wave-comparison') {
+        document.getElementById('standard-eval').hidden = true;
+        document.body.classList.add('wave-comparison');
+        import('./src/wave-comparison-eval.ts');
+      } else {
+        import('./src/splitflap-evals.ts');
+      }
+    </script>
   </body>
 </html>

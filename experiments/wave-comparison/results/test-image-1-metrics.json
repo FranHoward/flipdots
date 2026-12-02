@@ -1,0 +1,111 @@
+{
+  "source": "public/PNG_Tests/Test_Image_1.png",
+  "source_components_at_half_alpha": 22,
+  "cases": {
+    "simple-32x21": {
+      "on_cells": 402,
+      "cells_trimmed_by_opening": 4,
+      "components_with_source_body_support": 1,
+      "components_without_source_body_support": 0,
+      "distinct_onset_times": 32,
+      "seed_cells_zero_based_xy": [
+        [
+          0,
+          15
+        ]
+      ],
+      "onsets_per_250ms": [
+        19,
+        46,
+        64,
+        100,
+        64,
+        48,
+        30,
+        31
+      ],
+      "main_component_onset_x_correlation": 0.972,
+      "clip_ms": 3200,
+      "frames": 80
+    },
+    "detailed-32x21": {
+      "on_cells": 406,
+      "cells_trimmed_by_opening": 0,
+      "components_with_source_body_support": 1,
+      "components_without_source_body_support": 0,
+      "distinct_onset_times": 32,
+      "seed_cells_zero_based_xy": [
+        [
+          0,
+          15
+        ]
+      ],
+      "onsets_per_250ms": [
+        19,
+        46,
+        65,
+        103,
+        64,
+        48,
+        30,
+        31
+      ],
+      "main_component_onset_x_correlation": 0.965,
+      "clip_ms": 3200,
+      "frames": 80
+    },
+    "detailed-64x42": {
+      "on_cells": 1622,
+      "cells_trimmed_by_opening": 0,
+      "components_with_source_body_support": 1,
+      "components_without_source_body_support": 2,
+      "distinct_onset_times": 62,
+      "seed_cells_zero_based_xy": [
+        [
+          41,
+          16
+        ],
+        [
+          11,
+          18
+        ],
+        [
+          1,
+          29
+        ]
+      ],
+      "onsets_per_250ms": [
+        77,
+        203,
+        234,
+        411,
+        236,
+        193,
+        146,
+        122
+      ],
+      "main_component_onset_x_correlation": 0.96,
+      "clip_ms": 3200,
+      "frames": 80
+    }
+  },
+  "coarse_shared_cells_with_different_onsets": 0,
+  "coarse_trimmed_cells_zero_based_xy": [
+    [
+      4,
+      2
+    ],
+    [
+      3,
+      3
+    ],
+    [
+      4,
+      3
+    ],
+    [
+      6,
+      8
+    ]
+  ]
+}

@@ -1,6 +1,6 @@
 import { BrixelSimHardware, FlipdotSimAsyncHardware, FlipdotSimHardware, GroupAction, RynxHardware, SplitflapHardware, SplitflapState } from './hardware';
 import { parseToGroupAction } from './language2';
-import { Recorder } from './recorder';
+import { Recorder, type RecorderOptions } from './recorder';
 import { ALPHABET_WITH_EXCLAMATION } from './constants';
 import { getImages } from './util';
 import { RowOfDiscs } from './flipdisc';
@@ -57,6 +57,9 @@ export interface CaptureSpec {
     durationMs?: number;
     pngIntervalMs?: number;
     video?: boolean;
+    /** Render an async flipdot GIF at this fixed frame interval, independent of render speed. */
+    fixedGifFrameMs?: number;
+    onFile?: RecorderOptions['onFile'];
 }
 
 // ── Build context passed to each case ─────────────────────────────────────────
@@ -150,44 +153,54 @@ export class EvalRunner {
     private async runCase(c: EvalCase): Promise<void> {
         console.log(`[eval] starting: ${c.name}`);
         const hw = makeHardware(c.hardware);
-        let compiledViaDSL = false;
-
-        const ctx: EvalContext = {
-            loadImages: getImages,
-            fromDSL: async (program: string) => {
-                await parseToGroupAction(program, hw);
-                compiledViaDSL = true;
-            },
-        };
-
-        const result = await c.build(hw, ctx);
-
-        if (!compiledViaDSL) {
-            if (!Array.isArray(result)) {
-                throw new Error(
-                    `[eval] ${c.name}: build() must either return GroupAction[] or call ctx.fromDSL()`,
-                );
+        const capture = c.capture;
+        let sim = capture?.fixedGifFrameMs !== undefined ? getSimulation(hw) : undefined;
+        try {
+            if (capture?.fixedGifFrameMs !== undefined) {
+                if (!(sim instanceof RowOfDiscsAsync)) {
+                    throw new Error('Fixed-frame GIF capture requires async flipdot hardware.');
+                }
+                sim.renderer.setAnimationLoop(null);
             }
-            hw.compile(result);
-        }
+            let compiledViaDSL = false;
+            const ctx: EvalContext = {
+                loadImages: getImages,
+                fromDSL: async (program: string) => {
+                    await parseToGroupAction(program, hw);
+                    compiledViaDSL = true;
+                },
+            };
 
-        console.log(`[eval] running: ${c.name}`);
+            const result = await c.build(hw, ctx);
+            if (!compiledViaDSL) {
+                if (!Array.isArray(result)) {
+                    throw new Error(
+                        `[eval] ${c.name}: build() must either return GroupAction[] or call ctx.fromDSL()`,
+                    );
+                }
+                hw.compile(result);
+            }
 
-        if (c.capture) {
-            const sim = getSimulation(hw);
+            console.log(`[eval] running: ${c.name}`);
+            if (!capture) return;
+            sim ??= getSimulation(hw);
             if (!sim) {
                 console.warn(`[eval] ${c.name}: no simulation attached — skipping capture`);
                 return;
             }
-            const captureSpec = c.capture ?? {};
+            if (capture.fixedGifFrameMs !== undefined && sim instanceof RowOfDiscsAsync) {
+                await this.recordFixedGif(sim, c.name, capture, capture.fixedGifFrameMs);
+                return;
+            }
             const estimatedMs = (hw as { estimatedDurationMs?: number }).estimatedDurationMs ?? 0;
-            const durationMs = (captureSpec.durationMs ?? estimatedMs * 1.15) * 1.4;
+            const durationMs = (capture.durationMs ?? estimatedMs * 1.15) * 1.4;
             if (durationMs <= 0) {
                 console.warn(`[eval] ${c.name}: estimated duration is 0 — skipping capture`);
                 return;
             }
             console.log(`[eval] ${c.name}: recording for ${Math.round(durationMs)}ms`);
-            sim.recorder = new Recorder(sim.renderer);
+            const recorder = new Recorder(sim.renderer);
+            sim.recorder = recorder;
             const audioStream = (sim as { audioStream?: MediaStream }).audioStream;
             const audioCtx = (sim as { listener?: { context: AudioContext } }).listener?.context;
             console.log(`[eval] audioStream:`, audioStream, 'audioCtx state:', audioCtx?.state);
@@ -203,8 +216,8 @@ export class EvalRunner {
             }
             console.log(`[eval] audioCtx state after resume:`, audioCtx?.state);
             await new Promise<void>(resolve => {
-                sim.recorder!.start({
-                    ...captureSpec,
+                recorder.start({
+                    ...capture,
                     durationMs,
                     name: c.name,
                     audioStream,
@@ -215,11 +228,44 @@ export class EvalRunner {
                 });
             });
 
-            // Tear down before the next case so canvases don't accumulate.
-            sim.recorder = undefined;
-            sim.renderer.setAnimationLoop(null);
-            sim.renderer.domElement.remove();
-            sim.renderer.dispose();
+        } finally {
+            if (sim) {
+                sim.recorder = undefined;
+                sim.renderer.setAnimationLoop(null);
+                sim.renderer.domElement.remove();
+                sim.renderer.dispose();
+            }
         }
+    }
+
+    private async recordFixedGif(sim: RowOfDiscsAsync, name: string, capture: CaptureSpec, intervalMs: number) {
+        const durationMs = capture.durationMs ?? 0;
+        const frameCount = durationMs / intervalMs;
+        if (intervalMs < 10 || !Number.isInteger(intervalMs / 10) ||
+                frameCount < 1 || !Number.isInteger(frameCount)) {
+            throw new RangeError('GIF interval must be a multiple of 10 ms and divide the recording duration.');
+        }
+
+        const recorder = new Recorder(sim.renderer);
+        recorder.start({
+            name,
+            durationMs,
+            video: false,
+            gif: { fps: 1000 / intervalMs, maxFrames: frameCount },
+            onFile: capture.onFile,
+        });
+        let nextSimulationFrame = 0;
+        for (let index = 0; index < frameCount; index++) {
+            const elapsedMs = index * intervalMs;
+            const simulationFrame = Math.floor(elapsedMs * 60 / 1000);
+            while (nextSimulationFrame <= simulationFrame) {
+                sim.advanceFrame();
+                nextSimulationFrame++;
+            }
+            sim.renderer.render(sim.scene, sim.camera);
+            recorder.tick(elapsedMs);
+            if (index % 8 === 7) await new Promise(requestAnimationFrame);
+        }
+        recorder.tick(durationMs);
     }
 }

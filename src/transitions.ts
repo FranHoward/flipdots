@@ -813,6 +813,7 @@ export class OneByOne implements Transition {
         // What I should do is: 
         // establish frames that units are going to start flipping FASTER/SLOWER (let's say slower.)
         let flip = diffIndices(o1, o2, h);
+        if (flip.length === 0) return [];
         let [mask, x, y] = generateMaskFromCoords(flip, h);
         let [maskTime, times] = this.order.applyMask(mask as boolean[][]);
 
@@ -925,6 +926,7 @@ export class OneByOneKeepFlipping implements Transition {
 
     generateGroupActions = (o1: Target, o2: Target, t: Duration, h: HardwareInterface): GroupAction[] => {
         const flip = diffIndices(o1, o2, h);
+        if (flip.length === 0) return [];
         const diffSet = new Set(flip);
         let [mask, x, y] = generateMaskFromCoords(flip, h);
         let [maskTime] = this.order.applyMask(mask as boolean[][]);
@@ -1300,6 +1302,7 @@ export class WaveTransition implements Transition {
         // let flipTiming = h.actionDurations.get(Action.FLIP)!;
 
         let unitsToFlap = new Set(diffIndices(o1, o2, h));
+        if (unitsToFlap.size === 0) return [];
         console.log(frameDisplay(o1.draw()))
         console.log(frameDisplay(o2.draw()))
 
@@ -1546,6 +1549,7 @@ export class CascadeImage implements Transition {
         // establish frames that units are going to start flipping FASTER/SLOWER (let's say slower.)
 
         let flip = diffIndices(o1, o2, h);
+        if (flip.length === 0) return [];
         let [mask, x, y] = generateMaskFromCoords(flip, h);
         let [maskTime, times] = this.order.applyMask(mask as boolean[][]);
 
@@ -2839,6 +2843,7 @@ export class StaggeredRateTransition implements Transition {
 
     generateGroupActions = (o1: Target, o2: Target, t: Duration, h: HardwareInterface): GroupAction[] => {
         const flip = diffIndices(o1, o2, h);
+        if (flip.length === 0) return [];
         const [mask, x, y] = generateMaskFromCoords(flip, h);
         const [maskTime] = this.order.applyMask(mask as boolean[][]);
 
@@ -2901,6 +2906,7 @@ export class VerticalDriftRateTransition implements Transition {
 
     generateGroupActions = (o1: Target, o2: Target, t: Duration, h: HardwareInterface): GroupAction[] => {
         const flip = diffIndices(o1, o2, h);
+        if (flip.length === 0) return [];
         const [mask, x, y] = generateMaskFromCoords(flip, h);
         const [maskTime] = this.order.applyMask(mask as boolean[][]);
 
@@ -2983,6 +2989,7 @@ export class EvenOddRhythmTransition implements Transition {
 
     generateGroupActions = (o1: Target, o2: Target, t: Duration, h: HardwareInterface): GroupAction[] => {
         const flip = diffIndices(o1, o2, h);
+        if (flip.length === 0) return [];
         const [mask, x, y] = generateMaskFromCoords(flip, h);
         const [maskTime] = this.order.applyMask(mask as boolean[][]);
 

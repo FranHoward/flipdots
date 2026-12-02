@@ -122,32 +122,10 @@ export class RowOfDiscsAsync {
 
     initScene() {
         const geometry = new THREE.BoxGeometry(900, 900, 900);
-        var materials = [
-            new THREE.MeshBasicMaterial({
-                map: new THREE.TextureLoader().load('/skybox/Daylight Box_Left.bmp'),
-                side: THREE.BackSide,
-            }),
-            new THREE.MeshBasicMaterial({
-                map: new THREE.TextureLoader().load('/skybox/Daylight Box_Right.bmp'),
-                side: THREE.BackSide,
-            }),
-            new THREE.MeshBasicMaterial({
-                map: new THREE.TextureLoader().load('/skybox/Daylight Box_Top.bmp'),
-                side: THREE.BackSide,
-            }),
-            new THREE.MeshBasicMaterial({
-                map: new THREE.TextureLoader().load('/skybox/Daylight Box_Bottom.bmp'),
-                side: THREE.BackSide,
-            }),
-            new THREE.MeshBasicMaterial({
-                map: new THREE.TextureLoader().load('/skybox/Daylight Box_Back.bmp'),
-                side: THREE.BackSide,
-            }),
-            new THREE.MeshBasicMaterial({
-                map: new THREE.TextureLoader().load('/skybox/Daylight Box_Front.bmp'),
-                side: THREE.BackSide,
-            }),
-        ];
+        const loader = new THREE.TextureLoader().setPath(`${import.meta.env.BASE_URL}skybox/`);
+        const materials = ['Left', 'Right', 'Top', 'Bottom', 'Back', 'Front'].map(side =>
+            new THREE.MeshBasicMaterial({ map: loader.load(`Daylight Box_${side}.bmp`), side: THREE.BackSide }),
+        );
         const cube = new THREE.Mesh(geometry, materials);
 
         this.scene.add(cube);
@@ -728,7 +706,7 @@ varying vec3 vColor;
         this.nextFlipGenerator = newFlip;
     }
 
-    // Frame counter — increments every animate() call. Passed to
+    // Frame counter — increments every advanceFrame() call. Passed to
     // nextFlipGenerator so the generator can return per-frame schedules.
     globalFrame = 0;
 
@@ -765,7 +743,7 @@ varying vec3 vColor;
         }
     }
 
-    animate = () => {
+    advanceFrame() {
         // 1. Ask the generator what should START flipping at this exact
         //    frame. `undefined` is the cue to wipe state and reset.
         let next = this.nextFlipGenerator(this.globalFrame);
@@ -812,6 +790,10 @@ varying vec3 vColor;
         }
 
         this.globalFrame += 1;
+    }
+
+    animate = () => {
+        this.advanceFrame();
         this.renderer.render(this.scene, this.camera);
         this.recorder?.tick();
     }
